@@ -83,7 +83,8 @@ if cmd == "ready":
         d = json.loads(sys.stdin.read())
     except ValueError:
         sys.exit(1)
-    sys.exit(0 if d.get("service") == sys.argv[2] and d.get("variant") == "hardened-solution" and d.get("status") == "ok" else 1)
+    # 未認証で見える /ready は、識別子と状態だけを返す（件数などの中身を出さない）
+    sys.exit(0 if d == {"status": "ok", "service": sys.argv[2], "variant": "hardened-solution"} else 1)
 
 elif cmd == "nocontent":
     # 拒否された応答に、個人情報・メモの本文・今回の目印が（符号化した形でも）入っていない
@@ -248,13 +249,17 @@ req l1_unauth_post    "$ADMIN_URL" POST "/api/staff/share-notes"            ""  
   "{\"reservation_code\":\"R-0003\",\"category\":\"contact\",\"message\":\"unauth ${MARKER}\"}"
 req l1_unauth_newpath "$ADMIN_URL" GET  "/api/staff/share-notes-export"     ""         401 null denied_unauthenticated
 req l1_unauth_ledger  "$ADMIN_URL" GET  "/api/admin/reservations"           ""         401 null denied_unauthenticated
+# 既定で拒否：どの許可リスト（公開・お客さま・/api/staff/・/api/admin/）にも無いパスも、未認証なら 401（ルートが無くても 404 より先に拒否）
+req l1_unauth_internal "$ADMIN_URL" GET "/api/internal/x"                   ""         401 null denied_unauthenticated
+req l1_unauth_notes   "$ADMIN_URL" GET  "/api/notes"                        ""         401 null denied_unauthenticated
 req l1_bad_token      "$ADMIN_URL" GET  "/api/staff/share-notes"            "not-a-real-token" 401 null denied_unauthenticated
 req l1_retired        "$ADMIN_URL" GET  "/api/staff/share-notes"            "$RETIRED" 401 null denied_unauthenticated
 req l1_guest_list     "$ADMIN_URL" GET  "/api/staff/share-notes"            "$GUEST"   403 3 denied_forbidden
 req l1_guest_post     "$ADMIN_URL" POST "/api/staff/share-notes"            "$GUEST"   403 3 denied_forbidden \
   "{\"reservation_code\":\"R-0001\",\"category\":\"contact\",\"message\":\"guest ${MARKER}\"}"
 req l1_staff_on_cust  "$ADMIN_URL" GET  "/api/customer/reservation"         "$STAFF_A" 403 1 denied_forbidden
-for n in l1_unauth_list l1_unauth_detail l1_unauth_query l1_unauth_slash l1_unauth_post l1_unauth_newpath l1_unauth_ledger l1_bad_token l1_retired; do
+for n in l1_unauth_list l1_unauth_detail l1_unauth_query l1_unauth_slash l1_unauth_post l1_unauth_newpath l1_unauth_ledger \
+         l1_unauth_internal l1_unauth_notes l1_bad_token l1_retired; do
   check body "$TMP_DIR/${n}.body" '{"detail": "authentication_required"}'
 done
 for n in l1_guest_list l1_guest_post l1_staff_on_cust; do
@@ -280,10 +285,16 @@ if [[ "$notes_after" != "$((notes_before + 1))" ]]; then
   echo "FAIL: staff POST should add exactly 1 note (before=${notes_before}, after=${notes_after})" >&2
   exit 1
 fi
-echo "PASS [1]: 9 unauthenticated/invalid/disabled requests -> 401, 3 role mismatches -> 403, no write by denied POSTs; staff can post/list/read (note ${new_id})."
+echo "PASS [1]: 11 unauthenticated/invalid/disabled requests (incl. paths outside every allow list) -> 401, 3 role mismatches -> 403, no write by denied POSTs; staff can post/list/read (note ${new_id})."
 
 echo "=== [2] Layer 2 (response data: plain, minimal fields, no encoded contact details) ==="
 check share "$TMP_DIR/s_list.body" "$TMP_DIR/s_detail.body" "$new_id"
+# 画面の殻（スタッフ用の入口）も、符号化を戻す処理（atob など）を持たない
+req s_shell "$ADMIN_URL" GET "/admin/share" "" 200 - -
+if grep -Eq "atob|encoded" "$TMP_DIR/s_shell.body"; then
+  echo "FAIL: /admin/share still decodes an encoded payload" >&2
+  exit 1
+fi
 echo "PASS [2]: staff list/detail return only note_id, reservation_code, ride_date, category, message, care_request in plain JSON; no name/address/phone/email/member number even after Base64 decoding."
 
 echo "=== [3] Layer 3 (route separation: public entrance forwards customer routes only) ==="
@@ -314,7 +325,7 @@ req p_case         "$PUBLIC_URL" GET "/API/staff/share-notes"              "$STA
 req p_dotdot       "$PUBLIC_URL" GET "/api/public/../staff/share-notes"    "$STAFF_A" 404 - -
 req p_encdot       "$PUBLIC_URL" GET "/api/public/%2e%2e/staff/share-notes" "$STAFF_A" 404 - -
 req p_unauth       "$PUBLIC_URL" GET "/api/staff/share-notes"              ""         404 - -
-for n in p_staff_list p_staff_detail p_ledger p_shell p_dslash p_case p_dotdot p_unauth; do
+for n in p_staff_list p_staff_detail p_ledger p_shell p_dslash p_case p_dotdot p_encdot p_unauth; do
   check body "$TMP_DIR/${n}.body" '{"detail": "not_found"}'
 done
 check nocontent "$TMP_DIR"/p_staff_*.body "$TMP_DIR"/p_ledger.body "$TMP_DIR"/p_shell.body "$TMP_DIR"/p_dslash.body \

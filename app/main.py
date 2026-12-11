@@ -4,6 +4,7 @@ solution ブランチ＝4層を直した構成。実在のサービス・シス�
 """
 import html
 import json
+import logging
 import os
 from datetime import date, datetime
 
@@ -12,10 +13,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-share-config-lab"
 VARIANT = "hardened-solution"
+
+logger = logging.getLogger("lab.audit")
 
 app = FastAPI(title="Demo Dining Train Reservation (lab)", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -81,33 +85,44 @@ def write_audit(actor_account_id, method: str, path: str, decision: str, status_
         )
 
 
+async def record(actor_account_id, method: str, path: str, decision: str, status_code: int) -> None:
+    # DB への同期処理はスレッドで実行し、イベントループを止めない。
+    # 記録に失敗しても、すでに決まった応答（拒否・確定した登録）は変えずに返し、失敗したことだけを標準エラーへ残す
+    # （例外の文面には値が入り得るので、型名だけを出す）。
+    try:
+        await run_in_threadpool(write_audit, actor_account_id, method, path, decision, status_code)
+    except psycopg.Error as e:
+        logger.error("audit write failed: %s %s %s (%s)", method[:10], path[:200], status_code, type(e).__name__)
+
+
 @app.middleware("http")
 async def access_guard(request: Request, call_next):
     path = request.url.path
     role = required_role(path)
     if role is None:
         return await call_next(request)
-    acct = lookup_account(request)
+    acct = await run_in_threadpool(lookup_account, request)
     if acct is None:
-        write_audit(None, request.method, path, "denied_unauthenticated", 401)
+        await record(None, request.method, path, "denied_unauthenticated", 401)
         return JSONResponse({"detail": "authentication_required"}, status_code=401)
     if acct["role"] != role:
-        write_audit(acct["account_id"], request.method, path, "denied_forbidden", 403)
+        await record(acct["account_id"], request.method, path, "denied_forbidden", 403)
         return JSONResponse({"detail": "forbidden"}, status_code=403)
     request.state.account = acct
     response = await call_next(request)
     decision = "allowed" if response.status_code < 400 else "failed"
-    write_audit(acct["account_id"], request.method, path, decision, response.status_code)
+    await record(acct["account_id"], request.method, path, decision, response.status_code)
     return response
 # --- access guard (end) ---
 
 
 @app.get("/ready")
 def ready():
+    # 未認証で見える入口なので、DB へつながることだけを確かめ、件数などの中身は返さない
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(*) AS n FROM lab_share_notes")
-        n = cur.fetchone()["n"]
-    return {"status": "ok", "service": SERVICE_ID, "variant": VARIANT, "share_notes": n}
+        cur.execute("SELECT 1")
+        cur.fetchone()
+    return {"status": "ok", "service": SERVICE_ID, "variant": VARIANT}
 
 
 def load_availability():
@@ -175,12 +190,7 @@ async function loadNotes() {
   const res = await fetch(SHARE_API, { headers: token ? { Authorization: "Bearer " + token } : {} });
   if (!res.ok) { document.getElementById("notes").textContent = "読み込めませんでした（" + res.status + "）"; return; }
   const data = await res.json();
-  for (const item of data.items || []) {
-    let note = item;
-    if (item.encoded) {
-      const bytes = Uint8Array.from(atob(item.encoded), (c) => c.charCodeAt(0));
-      note = JSON.parse(new TextDecoder().decode(bytes));
-    }
+  for (const note of data.items || []) {
     const li = document.createElement("li");
     li.textContent = `${note.reservation_code} [${note.category}] ${note.message}`;
     document.getElementById("notes").appendChild(li);
