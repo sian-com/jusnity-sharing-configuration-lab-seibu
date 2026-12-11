@@ -37,7 +37,7 @@
         ・lab_access_audit テーブルはあるが、アプリは何も記録しない（運用・監視層）
 ```
 
-app と db はホストへポートを出していません（Compose の既定ネットワーク内だけ）。ホスト側に出るのは Nginx の2つの入口だけで、どちらも `127.0.0.1` に限定しています。
+app と db はホストへポートを出さず、外部（インターネット）へ出られない内部ネットワーク（`internal: true` の `backend`）にだけつないでいます。ホスト側に出るのは Nginx（gateway）の2つの入口だけで、どちらも `127.0.0.1` に限定しています。gateway だけが内部ネットワークとホスト側のネットワーク（`edge`）の両方につながるため、外向きの通信ができるのは gateway だけです。app は一般ユーザー（UID 10001）・読み取り専用のファイルシステム・Linux ケーパビリティなしで動かしています。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 
@@ -64,7 +64,7 @@ app と db はホストへポートを出していません（Compose の既定�
 - **OS / シェル**：macOS / Linux（Windows の場合は WSL2）
 - **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降を推奨（`docker version --format '{{.Server.Version}}'` で確認）
 - **コマンド**：`curl`、`bash`、`python3`（標準ライブラリだけを使います）
-- **使うイメージ**：`python:3.12-slim`、`postgres:16-alpine`、`nginx:1.27-alpine`（アプリのビルド時に PyPI から FastAPI などを取得します）
+- **使うイメージ**：`python:3.12-slim`、`postgres:16-alpine`、`nginx:1.27-alpine`（アプリのビルド時に PyPI から FastAPI などを取得します。イメージはタグ指定だけで、digest では固定していません）
 - **ポート変更**：環境変数 `LAB_PORT`（公開用の入口、既定 `21440`）と `LAB_ADMIN_PORT`（スタッフ用の入口、既定 `21441`）で変えられます。`.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に同じ値を渡してください。
 - **Compose のプロジェクト名**：`main` は `jusnity-lab-d48-main`、`solution` は `jusnity-lab-d48-solution`。スクリプトは `COMPOSE_PROJECT_NAME`（未設定ならこの名前）のプロジェクトだけを相手にします。
 
