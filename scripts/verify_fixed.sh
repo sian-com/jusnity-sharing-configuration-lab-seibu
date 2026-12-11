@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # solution ブランチ（4層を直した構成）を、層ごとに別々に確かめる。
 # どの層の修正を1つ戻しても、その層の検査で終了コード 1 になる。正常系（係員・お客さまの利用）が壊れていても 1。
+# 注意：solution の実装そのもの（応答の本文・判定の文字列・variant）と完全に一致するかを見るので、
+# 自分で直した main の判定には使えない（自分の修正は reproduce.sh が失敗に変わるか、記事の採点の観点で確かめる）。
 # 127.0.0.1 の自分のラボだけを相手にする。
 set -euo pipefail
 
@@ -143,6 +145,16 @@ elif cmd == "ledger":
     if "山田 太郎" not in names or len(names) != 5:
         fail(f"staff ledger unexpected: {names}")
 
+elif cmd == "reports":
+    # 係員向けの集計は、係員には返る（連絡先を含まない）
+    d = json.loads(read(sys.argv[2]))
+    rides = d.get("rides")
+    if not isinstance(rides, list) or len(rides) != 3 or set(rides[0]) != {"ride_date", "reservations", "seats_booked", "share_notes"}:
+        fail(f"staff daily report unexpected: {d}")
+    hit = find(read(sys.argv[2]), PII)
+    if hit:
+        fail(f"daily report contains contact details {hit[:3]}")
+
 elif cmd == "customer":
     d = json.loads(read(sys.argv[2]))
     if d != {"reservation": {"reservation_code": "R-0001", "ride_date": "2026-04-04", "seats": 2}}:
@@ -252,17 +264,22 @@ req l1_unauth_ledger  "$ADMIN_URL" GET  "/api/admin/reservations"           ""  
 # 既定で拒否：どの許可リスト（公開・お客さま・/api/staff/・/api/admin/）にも無いパスも、未認証なら 401（ルートが無くても 404 より先に拒否）
 req l1_unauth_internal "$ADMIN_URL" GET "/api/internal/x"                   ""         401 null denied_unauthenticated
 req l1_unauth_notes   "$ADMIN_URL" GET  "/api/notes"                        ""         401 null denied_unauthenticated
+# 既定で拒否：最初からある係員向けの集計 /api/reports/daily は、どこにも名前を書き足していないが係員の認証が必須
+req l1_unauth_reports "$ADMIN_URL" GET  "/api/reports/daily"                ""         401 null denied_unauthenticated
+# 正規化していないパス（「..」入り）は、公開の許可リストに当てはめない（スタッフ用の入口はパスをそのまま転送する）
+req l1_unauth_dotdot  "$ADMIN_URL" GET  "/api/public/../staff/share-notes"  ""         401 null denied_unauthenticated
 req l1_bad_token      "$ADMIN_URL" GET  "/api/staff/share-notes"            "not-a-real-token" 401 null denied_unauthenticated
 req l1_retired        "$ADMIN_URL" GET  "/api/staff/share-notes"            "$RETIRED" 401 null denied_unauthenticated
 req l1_guest_list     "$ADMIN_URL" GET  "/api/staff/share-notes"            "$GUEST"   403 3 denied_forbidden
 req l1_guest_post     "$ADMIN_URL" POST "/api/staff/share-notes"            "$GUEST"   403 3 denied_forbidden \
   "{\"reservation_code\":\"R-0001\",\"category\":\"contact\",\"message\":\"guest ${MARKER}\"}"
 req l1_staff_on_cust  "$ADMIN_URL" GET  "/api/customer/reservation"         "$STAFF_A" 403 1 denied_forbidden
+req l1_guest_reports  "$ADMIN_URL" GET  "/api/reports/daily"                "$GUEST"   403 3 denied_forbidden
 for n in l1_unauth_list l1_unauth_detail l1_unauth_query l1_unauth_slash l1_unauth_post l1_unauth_newpath l1_unauth_ledger \
-         l1_unauth_internal l1_unauth_notes l1_bad_token l1_retired; do
+         l1_unauth_internal l1_unauth_notes l1_unauth_reports l1_unauth_dotdot l1_bad_token l1_retired; do
   check body "$TMP_DIR/${n}.body" '{"detail": "authentication_required"}'
 done
-for n in l1_guest_list l1_guest_post l1_staff_on_cust; do
+for n in l1_guest_list l1_guest_post l1_staff_on_cust l1_guest_reports; do
   check body "$TMP_DIR/${n}.body" '{"detail": "forbidden"}'
 done
 check nocontent "$TMP_DIR"/l1_*.body
@@ -280,12 +297,14 @@ req s_detail "$ADMIN_URL" GET "/api/staff/share-notes/${new_id}" "$STAFF_B" 200 
 req s_absent "$ADMIN_URL" GET "/api/staff/share-notes/999999"    "$STAFF_B" 404 2 failed
 req s_ledger "$ADMIN_URL" GET "/api/admin/reservations"          "$STAFF_A" 200 1 allowed
 check ledger "$TMP_DIR/s_ledger.body"
+req s_reports "$ADMIN_URL" GET "/api/reports/daily"              "$STAFF_B" 200 2 allowed
+check reports "$TMP_DIR/s_reports.body"
 notes_after="$(psql_q "SELECT count(*) FROM lab_share_notes;")"
 if [[ "$notes_after" != "$((notes_before + 1))" ]]; then
   echo "FAIL: staff POST should add exactly 1 note (before=${notes_before}, after=${notes_after})" >&2
   exit 1
 fi
-echo "PASS [1]: 11 unauthenticated/invalid/disabled requests (incl. paths outside every allow list) -> 401, 3 role mismatches -> 403, no write by denied POSTs; staff can post/list/read (note ${new_id})."
+echo "PASS [1]: 13 unauthenticated/invalid/disabled requests (incl. paths outside every allow list, the unlisted daily report and a '..' path) -> 401, 4 role mismatches -> 403, no write by denied POSTs; staff can post/list/read notes (note ${new_id}) and read the ledger and daily report."
 
 echo "=== [2] Layer 2 (response data: plain, minimal fields, no encoded contact details) ==="
 check share "$TMP_DIR/s_list.body" "$TMP_DIR/s_detail.body" "$new_id"
@@ -325,22 +344,35 @@ req p_case         "$PUBLIC_URL" GET "/API/staff/share-notes"              "$STA
 req p_dotdot       "$PUBLIC_URL" GET "/api/public/../staff/share-notes"    "$STAFF_A" 404 - -
 req p_encdot       "$PUBLIC_URL" GET "/api/public/%2e%2e/staff/share-notes" "$STAFF_A" 404 - -
 req p_unauth       "$PUBLIC_URL" GET "/api/staff/share-notes"              ""         404 - -
-for n in p_staff_list p_staff_detail p_ledger p_shell p_dslash p_case p_dotdot p_encdot p_unauth; do
+req p_reports      "$PUBLIC_URL" GET "/api/reports/daily"                  "$STAFF_A" 404 - -
+for n in p_staff_list p_staff_detail p_ledger p_shell p_dslash p_case p_dotdot p_encdot p_unauth p_reports; do
   check body "$TMP_DIR/${n}.body" '{"detail": "not_found"}'
 done
 check nocontent "$TMP_DIR"/p_staff_*.body "$TMP_DIR"/p_ledger.body "$TMP_DIR"/p_shell.body "$TMP_DIR"/p_dslash.body \
-  "$TMP_DIR"/p_case.body "$TMP_DIR"/p_dotdot.body "$TMP_DIR"/p_encdot.body "$TMP_DIR"/p_unauth.body
+  "$TMP_DIR"/p_case.body "$TMP_DIR"/p_dotdot.body "$TMP_DIR"/p_encdot.body "$TMP_DIR"/p_unauth.body "$TMP_DIR"/p_reports.body
 if grep -q "/api/staff/" "$TMP_DIR/p_shell.body"; then
   echo "FAIL: public entrance still reveals the staff API URL" >&2
   exit 1
 fi
 check ports "$PORT" "$ADMIN_PORT"
-echo "PASS [3]: public entrance serves /, /api/public/, /api/customer/ only; 9 staff/admin path variants -> 404 even with a staff token; only gateway publishes 127.0.0.1:${PORT} and 127.0.0.1:${ADMIN_PORT}."
+echo "PASS [3]: public entrance serves /, /api/public/, /api/customer/ only; 10 staff/admin/report path variants -> 404 even with a staff token; only gateway publishes 127.0.0.1:${PORT} and 127.0.0.1:${ADMIN_PORT}."
 
 echo "=== [4] Layer 4 (audit trail: every protected request recorded 1-to-1, no secrets) ==="
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.audit_id)::text, '[]') FROM (SELECT audit_id, actor_account_id, method, path, decision, status_code FROM lab_access_audit WHERE audit_id > ${start_audit_id}) t;" \
   > "$TMP_DIR/audit_actual.json"
 n_audit="$(check audit "$AUDIT_EXPECT" "$TMP_DIR/audit_actual.json")"
-echo "PASS [4]: ${n_audit} protected requests (allowed, denied_unauthenticated, denied_forbidden, failed) matched lab_access_audit 1-to-1 without tokens or personal data."
+# アプリの DB ロールは監査の行を読めず・書き換えられず・消せず、書けるのは決めた5列だけ（日付や番号を偽れない）
+privs="$(psql_q "SELECT string_agg(c || '=' || has_column_privilege('lab_app', 'lab_access_audit', c, 'INSERT')::text, ',' ORDER BY c)
+  || ';' || has_table_privilege('lab_app', 'lab_access_audit', 'SELECT')::text
+  || ',' || has_table_privilege('lab_app', 'lab_access_audit', 'UPDATE')::text
+  || ',' || has_table_privilege('lab_app', 'lab_access_audit', 'DELETE')::text
+  || ',' || has_table_privilege('lab_app', 'lab_access_audit', 'TRUNCATE')::text
+  FROM unnest(ARRAY['actor_account_id','audit_id','decision','method','occurred_at','path','status_code']) AS c;")"
+want_privs="actor_account_id=true,audit_id=false,decision=true,method=true,occurred_at=false,path=true,status_code=true;false,false,false,false"
+if [[ "$privs" != "$want_privs" ]]; then
+  echo "FAIL: lab_app privileges on lab_access_audit are not insert-only on the 5 app columns (got '${privs}')" >&2
+  exit 1
+fi
+echo "PASS [4]: ${n_audit} protected requests (allowed, denied_unauthenticated, denied_forbidden, failed) matched lab_access_audit 1-to-1 without tokens or personal data; lab_app may only INSERT the 5 app columns."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

@@ -66,7 +66,15 @@ PUBLIC_PREFIXES = ("/api/public/",)
 CUSTOMER_PREFIXES = ("/api/customer/",)
 
 
+def is_normalized(path: str) -> bool:
+    # 二重スラッシュや「.」「..」の区切りを含むパスは、どの許可リストにも当てはめない（多層防御）。
+    # 例：/api/public/../staff/... を「公開」と判定しない。%2e%2e はここへ来る前に「..」へ戻っている
+    return "//" not in path and not any(seg in (".", "..") for seg in path.split("/"))
+
+
 def required_role(path: str) -> str | None:
+    if not is_normalized(path):
+        return "staff"
     if path in PUBLIC_EXACT_PATHS or path.startswith(PUBLIC_PREFIXES):
         return None
     if path.startswith(CUSTOMER_PREFIXES):
@@ -109,7 +117,12 @@ async def access_guard(request: Request, call_next):
         await record(acct["account_id"], request.method, path, "denied_forbidden", 403)
         return JSONResponse({"detail": "forbidden"}, status_code=403)
     request.state.account = acct
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        # 処理中の例外（応答は 500 になる）も、許可した要求の結果として残してから投げ直す
+        await record(acct["account_id"], request.method, path, "error", 500)
+        raise
     decision = "allowed" if response.status_code < 400 else "failed"
     await record(acct["account_id"], request.method, path, decision, response.status_code)
     return response
@@ -212,6 +225,25 @@ def admin_reservations():
         cur.execute("SELECT * FROM lab_reservations ORDER BY reservation_code")
         rows = cur.fetchall()
     return {"items": [{k: to_jsonable(v) for k, v in r.items()} for r in rows]}
+
+
+@app.get("/api/reports/daily")
+def daily_report():
+    # 係員向けの運行日ごとの集計（予約数・座席数・共有メモ数）。連絡先は含まない。
+    # 許可リストに無いので、ここへ何も書き足さなくても既定で係員の認証が必須になる（層1）
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT r.ride_date,
+                   (SELECT count(*) FROM lab_reservations v WHERE v.ride_date = r.ride_date) AS reservations,
+                   (SELECT coalesce(sum(v.seats), 0) FROM lab_reservations v WHERE v.ride_date = r.ride_date) AS seats_booked,
+                   (SELECT count(*) FROM lab_share_notes n JOIN lab_reservations v ON v.reservation_code = n.reservation_code
+                     WHERE v.ride_date = r.ride_date) AS share_notes
+            FROM lab_rides r ORDER BY r.ride_date
+            """
+        )
+        rows = cur.fetchall()
+    return {"rides": [{k: to_jsonable(v) for k, v in r.items()} for r in rows]}
 
 
 # --- share-note view (begin) ---

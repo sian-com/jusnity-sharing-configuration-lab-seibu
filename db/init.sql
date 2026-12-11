@@ -79,5 +79,8 @@ CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass' NOSUPERUSER NOCREATEDB NO
 GRANT CONNECT ON DATABASE lab_reserve TO lab_app;
 GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT ON lab_rides, lab_reservations, lab_accounts, lab_share_notes TO lab_app;
-GRANT INSERT ON lab_share_notes, lab_access_audit TO lab_app;
+GRANT INSERT ON lab_share_notes TO lab_app;
+-- 監査の行は、アプリが決めてよい5列だけを書ける（audit_id・occurred_at は DB が付ける。日付の遡りや番号の偽造をさせない）。
+-- SELECT・UPDATE・DELETE は与えない
+GRANT INSERT (actor_account_id, method, path, decision, status_code) ON lab_access_audit TO lab_app;
 GRANT USAGE ON SEQUENCE lab_share_notes_note_id_seq, lab_access_audit_audit_id_seq TO lab_app;
