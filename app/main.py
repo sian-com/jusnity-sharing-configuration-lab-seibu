@@ -1,8 +1,7 @@
 """教材用の予約サイト（架空の「デモ食堂列車」）。
 
-main ブランチ＝脆弱性のある構成。実在のサービス・システムの実装を写したものではありません。
+solution ブランチ＝4層を直した構成。実在のサービス・システムの実装を写したものではありません。
 """
-import base64
 import html
 import json
 import os
@@ -16,7 +15,7 @@ from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-share-config-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 app = FastAPI(title="Demo Dining Train Reservation (lab)", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -56,22 +55,50 @@ def lookup_account(request: Request):
 
 
 # --- access guard (begin) ---
-# スタッフ認証をかける範囲（前方一致）。
-# 誤設定：あとから追加した「スタッフ間の情報共有」機能（/api/staff/）を、この一覧へ足し忘れている。
-# 一覧に無いパスは、何も確かめずにそのまま応答する（既定で許可）。
-STAFF_ONLY_PREFIXES = ("/api/admin/",)
+# 層1（認可）：既定で拒否。公開してよいパスだけを明示し、それ以外はすべて認証の内側に入れる。
+# あとから新しいパスを足しても、ここへ書き足さない限りスタッフ認証が必須になる。
+PUBLIC_EXACT_PATHS = frozenset({"/", "/ready", "/admin/share"})  # /admin/share は画面の殻だけ（データなし）
+PUBLIC_PREFIXES = ("/api/public/",)
+CUSTOMER_PREFIXES = ("/api/customer/",)
+
+
+def required_role(path: str) -> str | None:
+    if path in PUBLIC_EXACT_PATHS or path.startswith(PUBLIC_PREFIXES):
+        return None
+    if path.startswith(CUSTOMER_PREFIXES):
+        return "customer"
+    return "staff"
+
+
+# 層4（記録）：認証が必要なパスへのアクセスを、許可も拒否もすべて残す。
+# トークン・個人情報・メモの本文・クエリ文字列は残さない（パスと判定だけ）。
+def write_audit(actor_account_id, method: str, path: str, decision: str, status_code: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO lab_access_audit (actor_account_id, method, path, decision, status_code)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            (actor_account_id, method[:10], path[:200], decision, status_code),
+        )
 
 
 @app.middleware("http")
 async def access_guard(request: Request, call_next):
-    if request.url.path.startswith(STAFF_ONLY_PREFIXES):
-        acct = lookup_account(request)
-        if acct is None:
-            return JSONResponse({"detail": "authentication_required"}, status_code=401)
-        if acct["role"] != "staff":
-            return JSONResponse({"detail": "forbidden"}, status_code=403)
-        request.state.account = acct
-    return await call_next(request)
+    path = request.url.path
+    role = required_role(path)
+    if role is None:
+        return await call_next(request)
+    acct = lookup_account(request)
+    if acct is None:
+        write_audit(None, request.method, path, "denied_unauthenticated", 401)
+        return JSONResponse({"detail": "authentication_required"}, status_code=401)
+    if acct["role"] != role:
+        write_audit(acct["account_id"], request.method, path, "denied_forbidden", 403)
+        return JSONResponse({"detail": "forbidden"}, status_code=403)
+    request.state.account = acct
+    response = await call_next(request)
+    decision = "allowed" if response.status_code < 400 else "failed"
+    write_audit(acct["account_id"], request.method, path, decision, response.status_code)
+    return response
 # --- access guard (end) ---
 
 
@@ -135,7 +162,7 @@ def customer_reservation(request: Request):
 
 
 # 管理画面の「情報共有」ページ（画面の殻だけ。データは下の API から取る）。
-# ブラウザの開発者ツールの通信一覧やページのソースを見れば、API の URL は誰でも分かる。
+# API の URL は開発者ツールで誰でも分かる前提で、API 側で認証・認可を確かめる（URL を隠すことに頼らない）。
 ADMIN_SHARE_PAGE = """<!doctype html><html lang='ja'><head><meta charset='utf-8'>
 <title>管理画面：スタッフ間の情報共有（教材）</title></head><body>
 <h1>スタッフ間の情報共有（教材用の架空の管理画面）</h1>
@@ -178,18 +205,18 @@ def admin_reservations():
 
 
 # --- share-note view (begin) ---
-# 共有メモに予約台帳の連絡先をまるごと結合し、JSON を Base64 で符号化して返す。
-# 「そのままでは読めない」が、Base64 は鍵なしで誰でも元に戻せる（暗号化ではない）。
+# 層2（応答データ）：共有に要る項目だけを平文で返す。連絡先（氏名・住所・電話・メール・会員番号）は
+# 結合しない。必要なときはスタッフ認証の内側の予約台帳 /api/admin/reservations を見る。
+# 符号化（Base64 など）は守りにならないので使わない。
+SHARE_NOTE_FIELDS = ("note_id", "reservation_code", "ride_date", "category", "message", "care_request")
 SHARE_NOTE_SQL = """
-    SELECT n.note_id, n.reservation_code, r.ride_date, r.guest_name, r.guest_address,
-           r.guest_phone, r.guest_email, r.member_no, n.category, n.message, n.care_request
+    SELECT n.note_id, n.reservation_code, r.ride_date, n.category, n.message, n.care_request
     FROM lab_share_notes n JOIN lab_reservations r ON r.reservation_code = n.reservation_code
 """
 
 
 def note_view(row) -> dict:
-    raw = json.dumps({k: to_jsonable(v) for k, v in row.items()}, ensure_ascii=False)
-    return {"note_id": row["note_id"], "encoded": base64.b64encode(raw.encode("utf-8")).decode("ascii")}
+    return {k: to_jsonable(row[k]) for k in SHARE_NOTE_FIELDS}
 # --- share-note view (end) ---
 
 
