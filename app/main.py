@@ -177,6 +177,24 @@ def admin_reservations():
     return {"items": [{k: to_jsonable(v) for k, v in r.items()} for r in rows]}
 
 
+@app.get("/api/reports/daily")
+def daily_report():
+    # 係員向けの運行日ごとの集計（予約数・座席数・共有メモ数）。連絡先は含まない。
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT r.ride_date,
+                   (SELECT count(*) FROM lab_reservations v WHERE v.ride_date = r.ride_date) AS reservations,
+                   (SELECT coalesce(sum(v.seats), 0) FROM lab_reservations v WHERE v.ride_date = r.ride_date) AS seats_booked,
+                   (SELECT count(*) FROM lab_share_notes n JOIN lab_reservations v ON v.reservation_code = n.reservation_code
+                     WHERE v.ride_date = r.ride_date) AS share_notes
+            FROM lab_rides r ORDER BY r.ride_date
+            """
+        )
+        rows = cur.fetchall()
+    return {"rides": [{k: to_jsonable(v) for k, v in r.items()} for r in rows]}
+
+
 # --- share-note view (begin) ---
 # 共有メモに予約台帳の連絡先をまるごと結合し、JSON を Base64 で符号化して返す。
 # 「そのままでは読めない」が、Base64 は鍵なしで誰でも元に戻せる（暗号化ではない）。

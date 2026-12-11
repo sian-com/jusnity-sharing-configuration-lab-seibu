@@ -19,7 +19,7 @@
 | ブランチ | 中身 | 用途 |
 |---|---|---|
 | `main`（現在） | **脆弱な構成のみ**（`scripts/reproduce.sh` 付き、解答なし） | 問題の再現と、人または AI エージェントによる多層修正の練習 |
-| `solution` | **4層を直した構成 ＋ 検証スクリプト `scripts/verify_fixed.sh`** | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `solution` | **4層を直した構成 ＋ 検証スクリプト `scripts/verify_fixed.sh`** | 解答例の確認用（`git checkout solution` で確認）。`verify_fixed.sh` は解答例の応答・判定の文字列と完全一致で照合するため、自分で直した `main` の合否判定には使えません |
 
 ## 構成図（`main` ブランチ）
 
