@@ -14,6 +14,8 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+    networks:
+      - backend
 
   app:
     build: ./app
@@ -22,6 +24,16 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # 一般ユーザー（Dockerfile の USER）で、読み取り専用のファイルシステム・権限の追加なしで動かす
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -32,3 +44,13 @@ services:
     ports:
       - "127.0.0.1:${LAB_PORT:-21440}:8080"
       - "127.0.0.1:${LAB_ADMIN_PORT:-21441}:8081"
+    networks:
+      - edge
+      - backend
+
+networks:
+  # app と db だけの内部ネットワーク。外部（インターネット）へは出られない
+  backend:
+    internal: true
+  # ホストへ 127.0.0.1 のポートを出すための、gateway だけがつながるネットワーク
+  edge: {}
